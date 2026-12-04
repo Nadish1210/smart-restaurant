@@ -2369,6 +2369,43 @@ begin
     jsonb_build_object('from', e.email, 'to', v_new), p_actor);
 end $$;
 
+-- Super Admin changes a restaurant owner's login email (the Edge Function updates the login itself).
+create or replace function public.service_authorize_owner_email_change(p_actor uuid, p_restaurant uuid, p_new_email text)
+returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare v_owner uuid; v_old text;
+begin
+  if not exists (select 1 from public.profiles p where p.id = p_actor and p.role = 'super_admin' and p.is_active) then
+    raise exception 'permission denied' using errcode = '42501';
+  end if;
+  select r.owner_id into v_owner from public.restaurants r where r.id = p_restaurant;
+  if v_owner is null then raise exception 'This restaurant has no owner yet. Use "Assign owner" first.'; end if;
+  select p.email into v_old from public.profiles p where p.id = v_owner;
+  if lower(btrim(p_new_email)) = lower(coalesce(v_old, '')) then raise exception 'That is already the current email.'; end if;
+  if exists (select 1 from public.profiles p where lower(p.email) = lower(btrim(p_new_email))) then
+    raise exception 'That email is already registered.';
+  end if;
+  return jsonb_build_object('user_id', v_owner, 'old_email', v_old);
+end $$;
+
+create or replace function public.service_finish_owner_email_change(p_actor uuid, p_restaurant uuid, p_new_email text)
+returns void
+language plpgsql security definer set search_path = ''
+as $$
+declare v_owner uuid; v_old text; v_new text := lower(btrim(p_new_email));
+begin
+  if not exists (select 1 from public.profiles p where p.id = p_actor and p.role = 'super_admin' and p.is_active) then
+    raise exception 'permission denied' using errcode = '42501';
+  end if;
+  select r.owner_id into v_owner from public.restaurants r where r.id = p_restaurant;
+  if v_owner is null then raise exception 'This restaurant has no owner yet.'; end if;
+  select p.email into v_old from public.profiles p where p.id = v_owner;
+  update public.profiles set email = v_new where id = v_owner;
+  perform public.log_audit('owner.email_change', 'restaurant', p_restaurant, p_restaurant,
+    jsonb_build_object('from', v_old, 'to', v_new), p_actor);
+end $$;
+
 create or replace function public.service_authorize_remove_employee(p_actor uuid, p_employee uuid)
 returns jsonb
 language plpgsql security definer set search_path = ''
@@ -2878,6 +2915,135 @@ begin
   perform public.log_audit('feedback.delete', 'feedback', p_id, v_rid);
 end $$;
 
+-- ---------------------------------------------------------------------------
+-- Owner AI assistant (chat). The Edge Function `owner-ai` calls these AS THE SIGNED-IN
+-- OWNER, so every function re-checks the role and the restaurant. The chat history is
+-- private to the owner who wrote it, and the owner can delete it at any time.
+-- ---------------------------------------------------------------------------
+create table if not exists public.ai_chat_messages (
+  id             uuid primary key default gen_random_uuid(),
+  restaurant_id  uuid not null references public.restaurants (id) on delete cascade,
+  user_id        uuid not null references public.profiles (id) on delete cascade,
+  role           text not null check (role in ('user', 'assistant')),
+  content        text not null check (char_length(content) between 1 and 6000),
+  created_at     timestamptz not null default now()
+);
+create index if not exists ai_chat_user_idx on public.ai_chat_messages (restaurant_id, user_id, created_at desc);
+alter table public.ai_chat_messages enable row level security;   -- no policies: only the functions below
+
+create or replace function public.ai_chat_settings() returns jsonb
+language plpgsql stable security definer set search_path = ''
+as $$
+declare v_rid uuid; v_enabled boolean; v_model text; v_name text;
+begin
+  v_rid := public._staff_restaurant(array['owner']);
+  select coalesce((s.value)::text::boolean, false) into v_enabled from public.system_settings s where s.key = 'ai_enabled';
+  select trim(both '"' from s.value::text) into v_model from public.system_settings s where s.key = 'ai_model';
+  select r.name into v_name from public.restaurants r where r.id = v_rid;
+  return jsonb_build_object('enabled', coalesce(v_enabled, false),
+                            'model', coalesce(nullif(v_model, ''), 'gemini-2.5-flash'),
+                            'restaurant_name', v_name);
+end $$;
+
+-- A compact, read-only snapshot of THIS restaurant's numbers for the assistant to answer from.
+create or replace function public.ai_chat_context() returns jsonb
+language plpgsql stable security definer set search_path = ''
+as $$
+declare v_rid uuid; d date := public.pkt_today(); v_lo timestamptz; v_ana jsonb; v_dash jsonb; v_fc jsonb;
+begin
+  v_rid := public._staff_restaurant(array['owner']);
+  v_lo := public.pkt_start(d - 29);
+  v_ana := public.analytics(d - 29, d);
+  v_dash := public.dashboard_summary() - 'recent_orders';
+  v_fc := public.demand_forecast();
+  return jsonb_build_object(
+    'today', d,
+    'currency', 'Rs.',
+    'note', 'Revenue counts completed, non-refunded orders only. Tips are not sales and not commission.',
+    'summary', v_dash,
+    'last_30_days', v_ana - 'low_stock',
+    'low_stock', v_ana -> 'low_stock',
+    'tomorrow_forecast', jsonb_build_object('date', v_fc -> 'tomorrow', 'expected_orders', v_fc -> 'tomorrow_orders',
+        'top_items', coalesce((select jsonb_agg(x) from (select e as x from jsonb_array_elements(v_fc -> 'items') e limit 12) q), '[]'::jsonb)),
+    'menu', jsonb_build_object(
+      'active_items', (select count(*) from public.menu_items m where m.restaurant_id = v_rid and m.is_active),
+      'unavailable_now', coalesce((select jsonb_agg(m.name order by m.name) from public.menu_items m
+                           where m.restaurant_id = v_rid and m.is_active and not m.is_available), '[]'::jsonb),
+      'not_sold_in_30_days', coalesce((select jsonb_agg(x.name order by x.name) from (
+                           select m.name from public.menu_items m
+                            where m.restaurant_id = v_rid and m.is_active
+                              and not exists (select 1 from public.order_items oi join public.orders o on o.id = oi.order_id
+                                               where oi.menu_item_id = m.id and o.status <> 'cancelled' and o.created_at >= v_lo)
+                            order by m.name limit 20) x), '[]'::jsonb)),
+    'feedback', jsonb_build_object(
+      'count_30_days', (select count(*) from public.feedback f where f.restaurant_id = v_rid and f.created_at >= v_lo),
+      'average_30_days', (select round(avg(f.rating)::numeric, 2) from public.feedback f where f.restaurant_id = v_rid and f.created_at >= v_lo),
+      'recent_comments', coalesce((select jsonb_agg(jsonb_build_object('rating', x.rating, 'comment', x.comment))
+                            from (select f.rating, left(f.comment, 200) as comment from public.feedback f
+                                   where f.restaurant_id = v_rid and f.comment is not null
+                                   order by f.created_at desc limit 5) x), '[]'::jsonb)));
+end $$;
+
+create or replace function public.ai_chat_history(p_limit integer default 40) returns jsonb
+language plpgsql stable security definer set search_path = ''
+as $$
+declare v_rid uuid;
+begin
+  v_rid := public._staff_restaurant(array['owner']);
+  return coalesce((select jsonb_agg(jsonb_build_object('id', x.id, 'role', x.role, 'content', x.content,
+                                                      'created_at', x.created_at) order by x.created_at, x.id)
+                     from (select m.* from public.ai_chat_messages m
+                            where m.restaurant_id = v_rid and m.user_id = auth.uid()
+                            order by m.created_at desc, m.id desc
+                            limit greatest(1, least(coalesce(p_limit, 40), 100))) x), '[]'::jsonb);
+end $$;
+
+-- Call BEFORE asking the AI: at most 30 questions per hour per owner (protects the AI key).
+create or replace function public.ai_chat_check() returns void
+language plpgsql stable security definer set search_path = ''
+as $$
+declare v_rid uuid;
+begin
+  v_rid := public._staff_restaurant(array['owner']);
+  if (select count(*) from public.ai_chat_messages m
+       where m.restaurant_id = v_rid and m.user_id = auth.uid() and m.role = 'user'
+         and m.created_at > now() - interval '1 hour') >= 30 then
+    raise exception 'You have asked many questions in the last hour. Please try again a little later.';
+  end if;
+end $$;
+
+-- Saves one question and its answer together. Keeps only the newest 200 messages.
+create or replace function public.ai_chat_save(p_question text, p_answer text) returns void
+language plpgsql security definer set search_path = ''
+as $$
+declare v_rid uuid; q text := left(btrim(coalesce(p_question, '')), 600); a text := left(btrim(coalesce(p_answer, '')), 6000);
+begin
+  v_rid := public._staff_restaurant(array['owner']);
+  if q = '' or a = '' then
+    raise exception 'Nothing to save.';
+  end if;
+  insert into public.ai_chat_messages (restaurant_id, user_id, role, content, created_at)
+  values (v_rid, auth.uid(), 'user', q, clock_timestamp()),
+         (v_rid, auth.uid(), 'assistant', a, clock_timestamp() + interval '1 millisecond');
+  delete from public.ai_chat_messages m
+   where m.restaurant_id = v_rid and m.user_id = auth.uid()
+     and m.id not in (select k.id from public.ai_chat_messages k
+                       where k.restaurant_id = v_rid and k.user_id = auth.uid()
+                       order by k.created_at desc, k.id desc limit 200);
+end $$;
+
+create or replace function public.ai_chat_clear() returns integer
+language plpgsql security definer set search_path = ''
+as $$
+declare v_rid uuid; v_n integer;
+begin
+  v_rid := public._staff_restaurant(array['owner']);
+  delete from public.ai_chat_messages m where m.restaurant_id = v_rid and m.user_id = auth.uid();
+  get diagnostics v_n = row_count;
+  perform public.log_audit('ai_chat.clear', 'ai_chat', null, v_rid, jsonb_build_object('messages', v_n));
+  return v_n;
+end $$;
+
 -- One-time helper for the FIRST Super Admin (see README). Run it from the SQL
 -- Editor only. It refuses to run if a Super Admin already exists.
 create or replace function public.bootstrap_super_admin(p_email text) returns text
@@ -2991,6 +3157,8 @@ grant execute on function
   public.update_request_status(uuid, text), public.escalate_stale_requests(),
   public.list_payments(text, integer), public.decide_payment(uuid, boolean, text), public.cancel_flags(),
   public.mark_kitchen_tips_given(), public.list_feedback(date, date), public.delete_feedback(uuid), public.demand_forecast(),
+  public.ai_chat_settings(), public.ai_chat_context(), public.ai_chat_history(integer), public.ai_chat_check(),
+  public.ai_chat_save(text, text), public.ai_chat_clear(),
   public.regenerate_table_token(uuid), public.adjust_stock(uuid, text, numeric, text),
   public.assign_table_waiter(uuid, uuid), public.set_waiter_tables(uuid, uuid[]),
   public.reassign_waiter_tables(uuid, uuid),
@@ -3027,6 +3195,8 @@ grant execute on function
   public.service_authorize_password_reset(uuid, uuid),
   public.service_authorize_email_change(uuid, uuid, text),
   public.service_finish_email_change(uuid, uuid, text),
+  public.service_authorize_owner_email_change(uuid, uuid, text),
+  public.service_finish_owner_email_change(uuid, uuid, text),
   public.service_authorize_remove_employee(uuid, uuid),
   public.service_finish_remove_employee(uuid, uuid)
   to service_role;

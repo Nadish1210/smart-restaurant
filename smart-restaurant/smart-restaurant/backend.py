@@ -37,7 +37,7 @@ DATABASE CONTRACT (implemented by database.sql - Part 3)
            admin_extend_subscription, admin_send_expiry_reminders,
            admin_review_payment, admin_send_message, admin_save_setting
   Edge Functions: admin-users (create_restaurant, assign_owner,
-           create_employee, reset_password, change_email, remove_employee), ai-assistant (status, test, recommend)
+           create_employee, reset_password, change_email, change_owner_email, remove_employee), ai-assistant (status, test, recommend)
   Storage: public bucket `restaurant-assets` (logos, menu images, folder per
            restaurant id) and private bucket `payment-proofs`.
   Customer link format: <CUSTOMER_APP_URL>/?t=<table token>
@@ -1236,6 +1236,15 @@ class SmartRestaurantAPI:
             "email": clean_email(new_email),
         })
 
+    def change_owner_email(self, restaurant_id, new_email) -> None:
+        """Super Admin changes a restaurant owner's login email."""
+        self._need("super_admin")
+        self._edge("admin-users", {
+            "action": "change_owner_email",
+            "restaurant_id": clean_uuid(restaurant_id, "Restaurant"),
+            "email": clean_email(new_email),
+        })
+
     def remove_employee(self, employee_id) -> None:
         """Deletes the login but keeps the record (name, commission history) for reports."""
         self._need("owner")
@@ -1382,6 +1391,27 @@ class SmartRestaurantAPI:
         self._need("owner")
         return _with_defaults(self._call("demand_forecast", {}), {
             "tomorrow": None, "tomorrow_orders": None, "items": [], "weekdays": []})
+
+    # -- Owner AI assistant (chat). Runs through the `owner-ai` Edge Function. --
+    def ai_chat_history(self) -> list[dict]:
+        self._need("owner")
+        rows = self._call("ai_chat_history", {"p_limit": 40}) or []
+        return [{"id": r.get("id"), "role": r.get("role"), "content": str(r.get("content") or ""),
+                 "created_at": r.get("created_at")} for r in rows if isinstance(r, dict)]
+
+    def ai_chat_send(self, message: str) -> str:
+        """Asks the assistant one question about this owner's restaurant. Returns the answer text."""
+        self._need("owner")
+        text = clean_text(message, "Question", 600, True)
+        body = self._edge("owner-ai", {"action": "chat", "message": text}, timeout=60)
+        reply = str(body.get("reply") or "").strip()
+        if not reply:
+            raise AppError("The assistant did not give an answer. Please try again.")
+        return reply
+
+    def ai_chat_clear(self) -> int:
+        self._need("owner")
+        return int(self._call("ai_chat_clear", {}) or 0)
 
     def delete_feedback(self, feedback_id) -> None:
         self._need("owner")

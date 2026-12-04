@@ -127,6 +127,7 @@ DEFAULT_LABELS: dict[str, str] = {
     "nav_analytics": "Sales Analytics",
     "nav_feedback": "Customer Feedback",
     "nav_forecast": "Demand Forecast",
+    "nav_ai_chat": "AI Assistant",
     "nav_restaurant": "Restaurant Profile",
     "nav_subscription": "Subscription",
     "nav_messages": "Messages",
@@ -140,7 +141,7 @@ NAV_ICONS = {
     "admin_settings": "🛠️", "admin_ai": "🤖", "admin_audit": "📜",
     "dashboard": "📊", "orders": "🧾", "kitchen": "🍳", "requests": "🔔", "payments": "💵",
     "menu": "📖", "tables": "🪑", "staff": "🧑‍🍳", "commission": "💰",
-    "inventory": "📦", "expenses": "💸", "analytics": "📈", "feedback": "⭐", "forecast": "🔮", "restaurant": "🏪",
+    "inventory": "📦", "expenses": "💸", "analytics": "📈", "feedback": "⭐", "forecast": "🔮", "ai_chat": "🤖", "restaurant": "🏪",
     "subscription": "💳", "messages": "✉️", "my_stats": "📈", "account": "👤",
 }
 
@@ -152,7 +153,7 @@ ROLE_PAGES = {
     ],
     "owner": [
         "dashboard", "orders", "kitchen", "requests", "payments", "menu", "tables", "staff",
-        "commission", "inventory", "expenses", "analytics", "forecast", "feedback", "restaurant",
+        "commission", "inventory", "expenses", "analytics", "forecast", "ai_chat", "feedback", "restaurant",
         "subscription", "messages", "account",
     ],
     "waiter": ["orders", "kitchen", "requests", "payments", "my_stats", "account"],
@@ -535,6 +536,36 @@ def allowed_pages(role: str, gate: dict) -> list[str]:
     return pages
 
 
+_SIDEBAR_SCROLL_JS = """<script>
+(function(){try{
+var p=window.parent,d=p.document;
+function boxes(){var o=[],q=['[data-testid="stSidebarContent"]','[data-testid="stSidebarUserContent"]',
+'section[data-testid="stSidebar"]','section[data-testid="stSidebar"] > div'];
+q.forEach(function(s){var e=d.querySelector(s);if(e&&o.indexOf(e)<0)o.push(e);});
+var c=d.querySelector('[data-testid="stSidebarContent"]');if(c&&c.parentElement&&o.indexOf(c.parentElement)<0)o.push(c.parentElement);
+return o;}
+if(!p.__srSideInit){p.__srSideInit=true;p.__srSideTop=0;p.__srSideLock=false;
+var save=function(){if(p.__srSideLock)return;
+boxes().forEach(function(e){if(e.scrollTop>0)p.__srSideTop=e.scrollTop;});};
+d.addEventListener("pointerdown",function(ev){var t=ev.target;
+if(t&&t.closest&&t.closest('[data-testid="stSidebar"]')){p.__srSideLock=false;save();}},true);
+d.addEventListener("scroll",function(ev){var t=ev.target;
+if(t&&t.closest&&t.closest('[data-testid="stSidebar"]')&&!p.__srSideLock&&t.scrollTop>0)p.__srSideTop=t.scrollTop;},true);
+}
+var want=p.__srSideTop||0;
+if(want>0){p.__srSideLock=true;
+var put=function(){boxes().forEach(function(e){if(e.scrollHeight>e.clientHeight)e.scrollTop=want;});};
+[0,60,150,300,600,1000].forEach(function(ms){setTimeout(put,ms);});
+setTimeout(function(){p.__srSideLock=false;},1200);}
+}catch(e){}})();
+</script>"""
+
+
+def keep_sidebar_scroll() -> None:
+    """Keeps the sidebar menu scrolled where the user left it when the page reruns after a click."""
+    components.html(_SIDEBAR_SCROLL_JS, height=0)
+
+
 def render_sidebar(api, pages: list[str], gate: dict) -> str:
     ctx = api.ctx
     with st.sidebar:
@@ -552,6 +583,7 @@ def render_sidebar(api, pages: list[str], gate: dict) -> str:
         st.selectbox("Theme", list(THEMES), key="theme")
         if st.button(t("sign_out")):
             sign_out(api)
+    keep_sidebar_scroll()
     return page
 
 
@@ -720,6 +752,20 @@ def _admin_restaurant_list(api) -> None:
                                 ok, _ = attempt(api.reset_user_password, r["owner_email"], npw)
                                 if ok:
                                     st.success("Owner password changed.")
+            if r.get("owner_email"):
+                with st.expander("✉️ Change owner email"):
+                    st.caption(f"Current: {r['owner_email']}. The owner signs in with the new email from now on "
+                               "(password stays the same).")
+                    with st.form(f"owner_mail_{rid}", clear_on_submit=True):
+                        o_new = st.text_input("New owner email")
+                        if st.form_submit_button("Change owner email"):
+                            if "@" not in o_new:
+                                st.error("Enter a valid email.")
+                            else:
+                                ok, _ = attempt(api.change_owner_email, rid, o_new.strip())
+                                if ok:
+                                    flash("Owner email changed.")
+                                    st.rerun()
             with st.expander("👤 Assign or replace owner"):
                 st.caption("Use an existing owner email, or enter a name and temporary password "
                            "to create a new owner account.")
@@ -2015,6 +2061,66 @@ def page_feedback(api) -> None:
                         st.rerun()
 
 
+_AI_SUGGESTIONS = [
+    "Aaj ki sale kitni hui?",
+    "Pichle 30 din me sab se zyada kya bika?",
+    "Kaunsi items kam bik rahi hain?",
+    "Kal kya taiyar rakhna chahiye?",
+    "Customer feedback ka khulasa do.",
+]
+
+
+def _ai_ask(api, text: str) -> None:
+    """Sends one question, then stores the result so the page can show it."""
+    text = (text or "").strip()
+    if not text:
+        return
+    ok, reply = attempt(api.ai_chat_send, text)
+    if ok:
+        st.rerun()
+
+
+def page_ai_chat(api) -> None:
+    _title("ai_chat", "Ask questions about your own restaurant: sales, best sellers, stock, feedback and tomorrow's preparation.")
+    ok, rows = attempt(api.ai_chat_history)
+    if not ok:
+        return
+    top = st.columns([4, 1])
+    with top[1]:
+        if rows and st.button("🗑️ Delete chat", key="ai_clear_btn", use_container_width=True):
+            st.session_state["ai_confirm_clear"] = True
+    if st.session_state.get("ai_confirm_clear"):
+        st.warning("Delete the whole chat history? This cannot be undone.")
+        c1, c2 = st.columns(2)
+        if c1.button("Yes, delete", type="primary", key="ai_clear_yes"):
+            ok2, _ = attempt(api.ai_chat_clear)
+            st.session_state["ai_confirm_clear"] = False
+            if ok2:
+                flash("Chat deleted.")
+                st.rerun()
+        if c2.button("Cancel", key="ai_clear_no"):
+            st.session_state["ai_confirm_clear"] = False
+            st.rerun()
+    if not rows:
+        st.info("Ask me anything about your restaurant. Try one of these:")
+        for i, q in enumerate(_AI_SUGGESTIONS):
+            if st.button(q, key=f"ai_sug_{i}"):
+                with st.spinner("Thinking..."):
+                    _ai_ask(api, q)
+    for m in rows:
+        with st.chat_message("user" if m["role"] == "user" else "assistant"):
+            st.markdown(m["content"])
+    question = st.chat_input("Type your question (max 600 characters)", max_chars=600, key="ai_chat_input")
+    if question:
+        with st.chat_message("user"):
+            st.markdown(question)
+        with st.chat_message("assistant"):
+            with st.spinner("Thinking..."):
+                _ai_ask(api, question)
+    st.caption("AI answers can be wrong. It only reads your own restaurant's data and cannot change anything. "
+               "Check important numbers on the Sales Analytics page.")
+
+
 def page_forecast(api) -> None:
     _title("forecast", "A simple estimate of what to prepare tomorrow, based on the same weekday in the last 8 weeks.")
     ok, d = attempt(api.demand_forecast)
@@ -2197,5 +2303,5 @@ PAGES = {
     "commission": page_commission, "inventory": page_inventory, "expenses": page_expenses,
     "analytics": page_analytics, "restaurant": page_restaurant,
     "subscription": page_subscription, "messages": page_messages,
-    "my_stats": page_my_stats, "account": page_account, "feedback": page_feedback, "forecast": page_forecast,
+    "my_stats": page_my_stats, "account": page_account, "feedback": page_feedback, "forecast": page_forecast, "ai_chat": page_ai_chat,
 }
