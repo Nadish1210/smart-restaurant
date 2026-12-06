@@ -42,6 +42,10 @@ label.field { display: block; font-weight: 600; margin: 12px 0 6px; }
 .chips::-webkit-scrollbar { display: none; }
 .chip { flex: 0 0 auto; min-height: 40px; padding: 0 14px; border-radius: 999px; background: var(--card);
         border: 1px solid var(--line); font-weight: 600; }
+.chips.sub { padding: 2px 0 6px; align-items: center; }
+.chips.sub[hidden] { display: none; }
+.chips.sub .chip { min-height: 34px; padding: 0 12px; font-size: 0.9rem; }
+.chip-label { flex: 0 0 auto; font-size: 0.85rem; color: var(--muted, #64748b); }
 .chip[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
 
 .list { display: grid; gap: 10px; margin-top: 8px; }

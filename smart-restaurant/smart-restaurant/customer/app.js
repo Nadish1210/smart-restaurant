@@ -425,15 +425,6 @@
     };
     make("all", "All");
     state.menu.categories.forEach(function (c) { make(c.id, c.name); });
-    [["is_kids", "👶 Kids"], ["is_family", "👨‍👩‍👧 Family"], ["is_mild", "🌿 Mild"]].forEach(function (t) {
-      if (!state.menu.items.some(function (i) { return i[t[0]]; })) return;
-      var b = h("button", {
-        type: "button", class: "chip", "aria-pressed": String(state.tag === t[0]), text: t[1],
-        onclick: function () { state.tag = state.tag === t[0] ? "" : t[0]; state.chipFocus = "t:" + t[0]; renderChips(); renderMenu(); }
-      });
-      if (state.chipFocus === "t:" + t[0]) focusEl = b;
-      box.appendChild(b);
-    });
     // Rebuilding the row resets its sideways scroll. Put it back, then bring the clicked chip into view.
     box.scrollLeft = left;
     if (focusEl) {
@@ -441,6 +432,31 @@
       box.scrollLeft += (c.left - r.left) - (box.clientWidth - c.width) / 2;
       state.chipFocus = "";
     }
+    renderTagRow();
+  }
+
+  // Second row under the categories: "Show only: Kids / Family / Mild", only for what the chosen category really has.
+  var TAGS = [["is_kids", "👶 Kids"], ["is_family", "👨‍👩‍👧 Family"], ["is_mild", "🌿 Mild"]];
+  function renderTagRow() {
+    var main = $("chips");
+    var row = $("tagChips");
+    if (!row) {
+      row = h("div", { id: "tagChips", class: "chips sub", role: "group", "aria-label": "Show only" });
+      main.parentNode.insertBefore(row, main.nextSibling);
+    }
+    clear(row);
+    var inCat = state.menu.items.filter(function (i) { return state.category === "all" || i.category_id === state.category; });
+    var avail = TAGS.filter(function (t) { return inCat.some(function (i) { return i[t[0]]; }); });
+    if (state.tag && !avail.some(function (t) { return t[0] === state.tag; })) state.tag = "";
+    row.hidden = !avail.length;
+    if (!avail.length) return;
+    row.appendChild(h("span", { class: "chip-label", text: "Show only:" }));
+    avail.forEach(function (t) {
+      row.appendChild(h("button", {
+        type: "button", class: "chip", "aria-pressed": String(state.tag === t[0]), text: t[1],
+        onclick: function () { state.tag = state.tag === t[0] ? "" : t[0]; renderTagRow(); renderMenu(); }
+      }));
+    });
   }
 
   function qtyInCart(id) {
