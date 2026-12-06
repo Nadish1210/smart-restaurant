@@ -412,22 +412,35 @@
 
   function renderChips() {
     var box = $("chips");
+    var left = box.scrollLeft;
     clear(box);
+    var focusEl = null;
     var make = function (id, label) {
-      box.appendChild(h("button", {
+      var b = h("button", {
         type: "button", class: "chip", "aria-pressed": String(state.category === id), text: label,
-        onclick: function () { state.category = id; renderChips(); renderMenu(); }
-      }));
+        onclick: function () { state.category = id; state.chipFocus = "c:" + id; renderChips(); renderMenu(); }
+      });
+      if (state.chipFocus === "c:" + id) focusEl = b;
+      box.appendChild(b);
     };
     make("all", "All");
     state.menu.categories.forEach(function (c) { make(c.id, c.name); });
     [["is_kids", "👶 Kids"], ["is_family", "👨‍👩‍👧 Family"], ["is_mild", "🌿 Mild"]].forEach(function (t) {
       if (!state.menu.items.some(function (i) { return i[t[0]]; })) return;
-      box.appendChild(h("button", {
+      var b = h("button", {
         type: "button", class: "chip", "aria-pressed": String(state.tag === t[0]), text: t[1],
-        onclick: function () { state.tag = state.tag === t[0] ? "" : t[0]; renderChips(); renderMenu(); }
-      }));
+        onclick: function () { state.tag = state.tag === t[0] ? "" : t[0]; state.chipFocus = "t:" + t[0]; renderChips(); renderMenu(); }
+      });
+      if (state.chipFocus === "t:" + t[0]) focusEl = b;
+      box.appendChild(b);
     });
+    // Rebuilding the row resets its sideways scroll. Put it back, then bring the clicked chip into view.
+    box.scrollLeft = left;
+    if (focusEl) {
+      var c = focusEl.getBoundingClientRect(), r = box.getBoundingClientRect();
+      box.scrollLeft += (c.left - r.left) - (box.clientWidth - c.width) / 2;
+      state.chipFocus = "";
+    }
   }
 
   function qtyInCart(id) {
@@ -457,6 +470,14 @@
       h("button", { type: "button", "aria-label": "Add one more " + item.name, text: "+", disabled: q >= MAX_QTY, onclick: function () { setQty(item, q + 1); } }));
   }
 
+  // "⏱ about 15 min · 🔥 450 kcal": only the parts the owner filled in.
+  function itemFacts(item) {
+    var parts = [];
+    if (Number(item.prep_minutes) > 0) parts.push("⏱ about " + Math.round(Number(item.prep_minutes)) + " min");
+    if (Number(item.calories) > 0) parts.push("🔥 " + Math.round(Number(item.calories)) + " kcal");
+    return parts.length ? h("p", { class: "small", text: parts.join(" · ") }) : null;
+  }
+
   function itemCard(item) {
     var img = item.image_url && /^https:\/\//.test(item.image_url)
       ? h("img", { src: item.image_url, alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: function (e) { e.target.style.display = "none"; } }) : null;
@@ -466,7 +487,7 @@
         h("div", null, item.is_featured ? h("span", { class: "badge", text: "⭐ Featured" }) : null, item.is_popular ? h("span", { class: "badge", text: "🔥 Popular" }) : null),
         h("h3", { text: item.name }),
         item.description ? h("p", { class: "desc", text: item.description }) : null,
-        Number(item.prep_minutes) > 0 ? h("p", { class: "small", text: "⏱ about " + item.prep_minutes + " min" }) : null),
+        itemFacts(item)),
       h("div", { class: "actions" }, h("span", { class: "price", text: formatPkr(item.price) }), stepper(item)));
   }
 
@@ -766,7 +787,15 @@
 
   function whenText(iso) { try { return new Date(iso).toLocaleString(); } catch (e) { return ""; } }
 
+  // Re-drawing the bill empties and refills it, which can throw the page back to the top.
+  // Remember where the customer was and put the page back after drawing.
   function renderBill() {
+    var y = window.pageYOffset || document.documentElement.scrollTop || 0;
+    drawBill();
+    if (y > 0 && (window.pageYOffset || document.documentElement.scrollTop || 0) !== y) window.scrollTo(0, y);
+  }
+
+  function drawBill() {
     var box = $("billBody");
     clear(box);
     var live = billOrders(state.orders);
