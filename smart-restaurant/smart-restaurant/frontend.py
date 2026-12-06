@@ -177,14 +177,18 @@ PRESETS = ["Today", "Yesterday", "Last 7 days", "Last 30 days", "This month",
            "Previous month", "Custom range"]
 
 THEMES = {
-    "Emerald": dict(primary="#059669", bg="#f4f7f6", card="#ffffff", text="#0f172a",
-                    sidebar="#064e3b", sidebar_text="#ecfdf5", border="#d1e7dd"),
-    "Ocean": dict(primary="#2563eb", bg="#f3f6fb", card="#ffffff", text="#0f172a",
-                  sidebar="#1e3a8a", sidebar_text="#eff6ff", border="#d6e0f5"),
-    "Sunset": dict(primary="#ea580c", bg="#fbf6f2", card="#ffffff", text="#1c1917",
-                   sidebar="#7c2d12", sidebar_text="#fff7ed", border="#f0ddd0"),
-    "Midnight": dict(primary="#8b5cf6", bg="#0f172a", card="#1e293b", text="#e2e8f0",
-                     sidebar="#020617", sidebar_text="#e2e8f0", border="#334155"),
+    "Emerald": dict(primary="#059669", accent="#10b981", bg="#f1f7f4", card="#ffffff", text="#0f172a",
+                    sidebar="#064e3b", sidebar2="#0b7a5a", sidebar_text="#ecfdf5", border="#cfe6dc"),
+    "Spice": dict(primary="#dc2626", accent="#f59e0b", bg="#fdf6f1", card="#ffffff", text="#1c1917",
+                  sidebar="#7f1d1d", sidebar2="#c2410c", sidebar_text="#fff7ed", border="#f3d9c8"),
+    "Ocean": dict(primary="#2563eb", accent="#06b6d4", bg="#f1f5fc", card="#ffffff", text="#0f172a",
+                  sidebar="#1e3a8a", sidebar2="#2563eb", sidebar_text="#eff6ff", border="#d3def5"),
+    "Royal": dict(primary="#7c3aed", accent="#ec4899", bg="#f6f3fc", card="#ffffff", text="#1e1b4b",
+                  sidebar="#3b0764", sidebar2="#6d28d9", sidebar_text="#faf5ff", border="#e1d6f5"),
+    "Sunset": dict(primary="#ea580c", accent="#f59e0b", bg="#fcf6f0", card="#ffffff", text="#1c1917",
+                   sidebar="#7c2d12", sidebar2="#ea580c", sidebar_text="#fff7ed", border="#f1ddcb"),
+    "Midnight": dict(primary="#8b5cf6", accent="#22d3ee", bg="#0f172a", card="#1e293b", text="#e2e8f0",
+                     sidebar="#020617", sidebar2="#1e1b4b", sidebar_text="#e2e8f0", border="#334155"),
 }
 
 
@@ -293,10 +297,19 @@ def kpi_row(items: list[tuple[str, str]]) -> None:
             col.metric(label, value)
 
 
+def slicer(label: str, options: list[str], key: str, default: str) -> str:
+    """Button-style filter (a "slicer"). Falls back to a dropdown on older Streamlit versions."""
+    if hasattr(st, "pills"):
+        if st.session_state.get(key) not in options:
+            st.session_state[key] = default
+        picked = st.pills(label, options, selection_mode="single", key=key, label_visibility="collapsed")
+        return picked or default
+    return st.selectbox(label, options, index=options.index(default), key=key)
+
+
 def date_filter(key: str, default: str = "Today") -> tuple[date, date]:
-    c1, c2 = st.columns([2, 3])
-    preset = c1.selectbox("Period", PRESETS, index=PRESETS.index(default), key=f"{key}_preset")
     now = today()
+    preset = slicer("Period", PRESETS, f"{key}_preset", default)
     if preset == "Today":
         start = end = now
     elif preset == "Yesterday":
@@ -311,15 +324,25 @@ def date_filter(key: str, default: str = "Today") -> tuple[date, date]:
         end = now.replace(day=1) - timedelta(days=1)
         start = end.replace(day=1)
     else:
-        picked = c2.date_input("Dates", value=(now - timedelta(days=6), now), key=f"{key}_custom")
+        picked = st.date_input("Dates", value=(now - timedelta(days=6), now), key=f"{key}_custom")
         if isinstance(picked, (list, tuple)) and len(picked) == 2:
             start, end = picked
         else:
-            c2.info("Pick both a start and an end date.")
+            st.info("Pick both a start and an end date.")
             start, end = now - timedelta(days=6), now
     if preset != "Custom range":
-        c2.caption(f"{start:%d %b %Y} → {end:%d %b %Y}")
+        st.caption(f"📅 {start:%d %b %Y} → {end:%d %b %Y}")
     return start, end
+
+
+def chart(kind: str, data) -> None:
+    """Bar/line chart in the theme colour (plain chart if this Streamlit cannot colour it)."""
+    th = THEMES.get(st.session_state.get("theme", "Emerald"), THEMES["Emerald"])
+    fn = getattr(st, kind)
+    try:
+        fn(data, color=th["primary"])
+    except Exception:  # noqa: BLE001 - older Streamlit: draw it plain
+        fn(data)
 
 
 def read_upload(file, max_mb: int):
@@ -388,8 +411,9 @@ def _alert_if_increased(key: str, count: int, message: str, sound: bool, kind: s
 # Theme
 # ---------------------------------------------------------------------------
 def inject_theme() -> None:
-    th = THEMES.get(st.session_state.get("theme", "Emerald"), THEMES["Emerald"])
-    dark = st.session_state.get("theme") == "Midnight"
+    name = st.session_state.get("theme", "Emerald")
+    th = THEMES.get(name, THEMES["Emerald"])
+    dark = name == "Midnight"
     extra = (
         f".stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp p,.stApp label,.stApp li,"
         f".stApp span{{color:{th['text']};}}" if dark else ""
@@ -397,17 +421,59 @@ def inject_theme() -> None:
     st.markdown(
         f"""<style>
         .stApp{{background:{th['bg']};color:{th['text']};}}
-        .block-container{{padding-top:1.5rem;max-width:1200px;}}
-        [data-testid="stSidebar"]{{background:{th['sidebar']};}}
+        .block-container{{padding-top:1.2rem;max-width:1250px;}}
+        footer{{visibility:hidden;}}
+        /* Titles: bold with a coloured accent bar */
+        .stApp h1{{font-weight:800;letter-spacing:-0.5px;}}
+        .stApp h1::after{{content:"";display:block;width:70px;height:5px;border-radius:5px;margin-top:8px;
+            background:linear-gradient(90deg,{th['primary']},{th['accent']});}}
+        .stApp h2,.stApp h3{{font-weight:700;}}
+        /* Sidebar: gradient and pill-style menu */
+        [data-testid="stSidebar"]{{background:linear-gradient(180deg,{th['sidebar']} 0%,{th['sidebar2']} 100%);}}
         [data-testid="stSidebar"] label,[data-testid="stSidebar"] p,
         [data-testid="stSidebar"] h1,[data-testid="stSidebar"] h2,
         [data-testid="stSidebar"] h3,[data-testid="stSidebar"] .stCaption{{color:{th['sidebar_text']} !important;}}
+        [data-testid="stSidebar"] h1::after{{display:none;}}
+        [data-testid="stSidebar"] hr{{border-color:rgba(255,255,255,0.18);}}
+        [data-testid="stSidebar"] label[data-baseweb="radio"]{{display:flex;width:100%;padding:9px 12px;
+            margin:2px 0;border-radius:12px;transition:background .15s ease;cursor:pointer;}}
+        [data-testid="stSidebar"] label[data-baseweb="radio"]>div:first-child{{display:none;}}
+        [data-testid="stSidebar"] label[data-baseweb="radio"]:hover{{background:rgba(255,255,255,0.14);}}
+        [data-testid="stSidebar"] label[data-baseweb="radio"]:has(input:checked){{
+            background:rgba(255,255,255,0.24);box-shadow:inset 4px 0 0 {th['accent']};font-weight:700;}}
+        /* Buttons */
+        div.stButton>button,.stDownloadButton>button,.stFormSubmitButton>button{{border-radius:12px;
+            font-weight:600;transition:transform .12s ease,box-shadow .12s ease;}}
+        div.stButton>button:hover,.stDownloadButton>button:hover,.stFormSubmitButton>button:hover{{
+            transform:translateY(-1px);box-shadow:0 6px 14px rgba(0,0,0,0.12);}}
         div.stButton>button[kind="primary"],.stFormSubmitButton>button[kind="primary"]{{
-            background:{th['primary']};border:none;color:#fff;border-radius:10px;}}
-        div.stButton>button,.stDownloadButton>button{{border-radius:10px;}}
+            background:linear-gradient(135deg,{th['primary']},{th['accent']});border:none;color:#fff;}}
+        /* Cards, forms, tables */
         [data-testid="stMetric"]{{background:{th['card']};border:1px solid {th['border']};
-            border-radius:12px;padding:12px 16px;}}
-        [data-testid="stMetricValue"],[data-testid="stMetricLabel"]{{color:{th['text']};}}
+            border-left:6px solid {th['primary']};border-radius:14px;padding:14px 18px;
+            box-shadow:0 2px 8px rgba(15,23,42,0.06);transition:transform .15s ease,box-shadow .15s ease;}}
+        [data-testid="stMetric"]:hover{{transform:translateY(-2px);box-shadow:0 8px 18px rgba(15,23,42,0.12);}}
+        [data-testid="stMetricValue"]{{font-weight:800;color:{th['primary']};}}
+        [data-testid="stMetricLabel"]{{color:{th['text']};font-weight:600;opacity:.8;}}
+        [data-testid="stForm"],[data-testid="stExpander"]{{background:{th['card']};border:1px solid {th['border']};
+            border-radius:14px;}}
+        [data-testid="stDataFrame"]{{border:1px solid {th['border']};border-radius:12px;overflow:hidden;}}
+        [data-testid="stAlert"]{{border-radius:12px;}}
+        [data-baseweb="input"],[data-baseweb="select"]>div,[data-baseweb="textarea"]{{border-radius:10px;}}
+        /* Tabs as pills */
+        [data-baseweb="tab-list"]{{gap:6px;background:{th['card']};padding:6px;border-radius:14px;
+            border:1px solid {th['border']};}}
+        button[data-baseweb="tab"]{{border-radius:10px;padding:8px 16px;font-weight:600;}}
+        button[data-baseweb="tab"][aria-selected="true"]{{background:linear-gradient(135deg,{th['primary']},{th['accent']});}}
+        button[data-baseweb="tab"][aria-selected="true"] p{{color:#fff !important;}}
+        [data-baseweb="tab-highlight"],[data-baseweb="tab-border"]{{display:none;}}
+        /* Slicer buttons (period / status filters) */
+        [data-testid="stBaseButton-pills"]{{border-radius:999px;border:1px solid {th['border']};
+            background:{th['card']};font-weight:600;}}
+        [data-testid="stBaseButton-pills"]:hover{{border-color:{th['primary']};}}
+        [data-testid="stBaseButton-pillsActive"]{{border-radius:999px;border:none;font-weight:700;
+            background:linear-gradient(135deg,{th['primary']},{th['accent']});box-shadow:0 4px 10px rgba(0,0,0,0.15);}}
+        [data-testid="stBaseButton-pillsActive"] p{{color:#fff !important;}}
         {extra}
         </style>""",
         unsafe_allow_html=True,
@@ -671,7 +737,7 @@ def page_admin_overview(api) -> None:
     daily = ov.get("daily_revenue") or []
     if daily:
         df = pd.DataFrame(daily)
-        st.bar_chart(df.set_index("date")["revenue"])
+        chart("bar_chart", df.set_index("date")["revenue"])
     else:
         st.info("No approved payments in this period.")
     st.subheader("Income by plan")
@@ -917,7 +983,7 @@ def page_admin_subscriptions(api) -> None:
 
 def page_admin_payments(api) -> None:
     _title("admin_payments", "Uploading a receipt never approves a payment. Only you can approve it.")
-    status = st.radio("Show", ["pending", "approved", "rejected", "all"], horizontal=True, key="pay_status")
+    status = slicer("Show", ["pending", "approved", "rejected", "all"], "pay_status", "pending")
     ok, rows = attempt(api.admin_list_payments, None if status == "all" else status)
     if not ok:
         return
@@ -1502,6 +1568,8 @@ def _item_form(api, item: dict | None, categories: list[dict], key: str) -> None
         mild = c8.checkbox("Mild spice", value=bool(item.get("is_mild")))
         prep = st.number_input("Preparation time (minutes, 0 = not shown to customers)", min_value=0, max_value=240,
                                step=1, value=int(item.get("prep_minutes") or 0))
+        cal = st.number_input("Calories per serving (kcal, 0 = not shown to customers)", min_value=0, max_value=5000,
+                              step=10, value=int(item.get("calories") or 0))
         if item.get("image_url"):
             st.image(item["image_url"], width=140)
         img = st.file_uploader("Image (PNG, JPG or WebP, max 3 MB)", type=["png", "jpg", "jpeg", "webp"],
@@ -1517,7 +1585,8 @@ def _item_form(api, item: dict | None, categories: list[dict], key: str) -> None
                                "price": price, "cost_price": cost or None, "description": desc.strip(),
                                "is_available": avail, "is_featured": feat, "is_popular": pop,
                                "is_kids": kids, "is_family": fam, "is_mild": mild,
-                               "image_url": item.get("image_url"), "prep_minutes": int(prep) or None}
+                               "image_url": item.get("image_url"), "prep_minutes": int(prep) or None,
+                               "calories": int(cal) or None}
                     up = read_upload(img, 3)
                     if up:
                         payload["image_url"] = api.upload_menu_image(*up)
@@ -1940,7 +2009,7 @@ def page_expenses(api) -> None:
     st.metric("Total expenses", _money(total))
     if rows:
         df = pd.DataFrame(rows)
-        st.bar_chart(df.groupby("category")["amount"].sum())
+        chart("bar_chart", df.groupby("category")["amount"].sum())
     show_table(rows, {"expense_date": "Date", "category": "Category", "description": "Description",
                       "amount": "Amount"}, money=("amount",))
     if rows:
@@ -1993,7 +2062,7 @@ def page_analytics(api) -> None:
     daily = a.get("daily") or []
     if daily:
         df = pd.DataFrame(daily).set_index("date")
-        st.line_chart(df["revenue"])
+        chart("line_chart", df["revenue"])
         st.download_button("⬇️ Download daily report (CSV)", df.reset_index().to_csv(index=False).encode("utf-8"),
                            file_name=f"sales-{start}-{end}.csv", mime="text/csv")
     else:
@@ -2003,7 +2072,7 @@ def page_analytics(api) -> None:
         st.subheader("Popular items")
         top = a.get("top_items") or []
         if top:
-            st.bar_chart(pd.DataFrame(top).set_index("name")["quantity"])
+            chart("bar_chart", pd.DataFrame(top).set_index("name")["quantity"])
         else:
             st.info("No data.")
     with c2:
@@ -2142,7 +2211,7 @@ def page_forecast(api) -> None:
     st.dataframe(rows, use_container_width=True, hide_index=True)
     days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
     st.subheader("Busiest days")
-    st.bar_chart({days[w["dow"]]: w["orders"] for w in d.get("weekdays") or []})
+    chart("bar_chart", {days[w["dow"]]: w["orders"] for w in d.get("weekdays") or []})
     st.caption("This is an estimate from past sales, not a guarantee. Holidays and weather can change demand.")
 
 
@@ -2253,13 +2322,13 @@ def page_my_stats(api) -> None:
     if daily and any(d["orders"] for d in daily):
         df = pd.DataFrame(daily).set_index("date")
         st.subheader("Completed orders per day")
-        st.bar_chart(df["orders"])
+        chart("bar_chart", df["orders"])
         if a.get("sales_visible"):
             st.subheader("My sales per day")
-            st.bar_chart(df["sales"])
+            chart("bar_chart", df["sales"])
         if a.get("commission_visible"):
             st.subheader("My commission per day")
-            st.bar_chart(df["commission"])
+            chart("bar_chart", df["commission"])
         best = max(daily, key=lambda d: d["orders"])
         st.caption(f"Busiest day: **{best['date']}** with {best['orders']} completed order(s).")
     else:
@@ -2285,7 +2354,7 @@ def page_my_stats(api) -> None:
     if hours:
         st.subheader("When my orders arrive (hour of day)")
         full = {h["hour"]: h["orders"] for h in hours}
-        st.bar_chart(pd.DataFrame({"orders": [full.get(h, 0) for h in range(24)]},
+        chart("bar_chart", pd.DataFrame({"orders": [full.get(h, 0) for h in range(24)]},
                                   index=[f"{h:02d}:00" for h in range(24)]))
 
 
