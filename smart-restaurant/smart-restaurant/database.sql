@@ -256,6 +256,9 @@ create unique index if not exists orders_idempotency_key on public.orders (resta
 alter table public.menu_items add column if not exists is_kids boolean not null default false;
 alter table public.menu_items add column if not exists is_family boolean not null default false;
 alter table public.menu_items add column if not exists is_mild boolean not null default false;
+-- Calories per serving (optional; shown to customers on the menu).
+alter table public.menu_items add column if not exists calories integer
+  check (calories is null or calories between 1 and 5000);
 
 -- Service promise: preparation time per dish, late-serving discount, cancel window.
 alter table public.menu_items add column if not exists prep_minutes integer
@@ -1597,7 +1600,7 @@ begin
     'items', coalesce((select jsonb_agg(jsonb_build_object('id', i.id, 'category_id', i.category_id, 'name', i.name,
                           'description', i.description, 'price', i.price, 'image_url', i.image_url,
                           'is_available', i.is_available, 'is_featured', i.is_featured, 'is_popular', i.is_popular,
-                          'prep_minutes', i.prep_minutes, 'is_kids', i.is_kids,
+                          'prep_minutes', i.prep_minutes, 'calories', i.calories, 'is_kids', i.is_kids,
                           'is_family', i.is_family, 'is_mild', i.is_mild)
                           order by i.name)
                          from public.menu_items i
@@ -3044,6 +3047,54 @@ begin
   return v_n;
 end $$;
 
+-- ---------------------------------------------------------------------------
+-- Customer menu assistant (Edge Function `ai-assistant`). The function runs as the public
+-- (anon) role for customers, so this gate checks the table QR token, that the Super Admin
+-- switched AI on, and rate-limits how often a table can ask (protects the AI key).
+-- ---------------------------------------------------------------------------
+create table if not exists public.ai_customer_calls (
+  id             uuid primary key default gen_random_uuid(),
+  restaurant_id  uuid not null references public.restaurants (id) on delete cascade,
+  table_id       uuid not null references public.restaurant_tables (id) on delete cascade,
+  created_at     timestamptz not null default now()
+);
+create index if not exists ai_customer_calls_idx on public.ai_customer_calls (table_id, created_at desc);
+alter table public.ai_customer_calls enable row level security;   -- no policies: only the function below
+
+create or replace function public.ai_customer_gate(p_token text) returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare t public.restaurant_tables; v_enabled boolean; v_model text;
+begin
+  t := public._customer_table(p_token);
+  select coalesce((s.value)::text::boolean, false) into v_enabled from public.system_settings s where s.key = 'ai_enabled';
+  select trim(both '"' from s.value::text) into v_model from public.system_settings s where s.key = 'ai_model';
+  if not coalesce(v_enabled, false) then
+    return jsonb_build_object('enabled', false);
+  end if;
+  if (select count(*) from public.ai_customer_calls c where c.table_id = t.id and c.created_at > now() - interval '10 minutes') >= 6 then
+    raise exception 'Please wait a little before asking again.';
+  end if;
+  if (select count(*) from public.ai_customer_calls c where c.restaurant_id = t.restaurant_id and c.created_at > now() - interval '1 day') >= 300 then
+    raise exception 'The assistant is busy today. Please browse the menu.';
+  end if;
+  insert into public.ai_customer_calls (restaurant_id, table_id) values (t.restaurant_id, t.id);
+  delete from public.ai_customer_calls c where c.created_at < now() - interval '3 days';
+  return jsonb_build_object('enabled', true, 'model', coalesce(nullif(v_model, ''), 'gemini-2.5-flash'));
+end $$;
+
+-- Super Admin only: the AI settings the function needs for "status" and "test".
+create or replace function public.ai_admin_settings() returns jsonb
+language plpgsql stable security definer set search_path = ''
+as $$
+declare v_enabled boolean; v_model text;
+begin
+  perform public._require_super();
+  select coalesce((s.value)::text::boolean, false) into v_enabled from public.system_settings s where s.key = 'ai_enabled';
+  select trim(both '"' from s.value::text) into v_model from public.system_settings s where s.key = 'ai_model';
+  return jsonb_build_object('enabled', coalesce(v_enabled, false), 'model', coalesce(nullif(v_model, ''), 'gemini-2.5-flash'));
+end $$;
+
 -- One-time helper for the FIRST Super Admin (see README). Run it from the SQL
 -- Editor only. It refuses to run if a Super Admin already exists.
 create or replace function public.bootstrap_super_admin(p_email text) returns text
@@ -3133,9 +3184,9 @@ grant update (full_name, phone, commission_pct, is_active) on public.restaurant_
 grant insert (restaurant_id, name, sort_order, is_active), update (name, sort_order, is_active)
   on public.menu_categories to authenticated;
 grant insert (restaurant_id, category_id, name, description, price, cost_price, image_url,
-              is_available, is_active, is_featured, is_popular, prep_minutes, is_kids, is_family, is_mild),
+              is_available, is_active, is_featured, is_popular, prep_minutes, calories, is_kids, is_family, is_mild),
       update (category_id, name, description, price, cost_price, image_url,
-              is_available, is_active, is_featured, is_popular, prep_minutes, is_kids, is_family, is_mild)
+              is_available, is_active, is_featured, is_popular, prep_minutes, calories, is_kids, is_family, is_mild)
   on public.menu_items to authenticated;
 grant insert (restaurant_id, label, seats), update (label, seats, is_active)
   on public.restaurant_tables to authenticated;
@@ -3157,6 +3208,7 @@ grant execute on function
   public.update_request_status(uuid, text), public.escalate_stale_requests(),
   public.list_payments(text, integer), public.decide_payment(uuid, boolean, text), public.cancel_flags(),
   public.mark_kitchen_tips_given(), public.list_feedback(date, date), public.delete_feedback(uuid), public.demand_forecast(),
+  public.ai_admin_settings(),
   public.ai_chat_settings(), public.ai_chat_context(), public.ai_chat_history(integer), public.ai_chat_check(),
   public.ai_chat_save(text, text), public.ai_chat_clear(),
   public.regenerate_table_token(uuid), public.adjust_stock(uuid, text, numeric, text),
@@ -3177,6 +3229,7 @@ grant execute on function
 -- Functions the public (QR customers and the login page) may call.
 grant execute on function
   public.get_public_settings(), public.get_labels(),
+  public.ai_customer_gate(text),
   public.customer_get_menu(text), public.customer_place_order(text, jsonb, text, text),
   public.customer_get_orders(text, uuid[]), public.customer_create_request(text, text, text),
   public.customer_get_requests(text), public.customer_create_payment(text, uuid[], text, text, uuid[]),
