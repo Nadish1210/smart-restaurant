@@ -1042,6 +1042,8 @@ class SmartRestaurantAPI:
             "is_mild": bool(payload.get("is_mild")),
             "prep_minutes": (clean_int(payload.get("prep_minutes"), "Preparation time", 1, 240)
                              if payload.get("prep_minutes") else None),
+            "calories": (clean_int(payload.get("calories"), "Calories", 1, 5000)
+                         if payload.get("calories") else None),
         }
         return self._save_row("menu_items", payload.get("id"), row, "Product")
 
